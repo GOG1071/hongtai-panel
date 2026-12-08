@@ -108,9 +108,13 @@ def media_frames(paths: list[Path], info: PanelInfo, fps: int, image_interval: f
 
 def _split_mjpeg(stream, chunk_size: int = 65536) -> Iterator[bytes]:
     """Yield complete JPEGs from a concatenated MJPEG byte stream."""
+    # read1, not read: a buffered read(n) blocks until n bytes arrive, which
+    # batches several small frames together and plays them as bursts with
+    # 100+ ms gaps between. read1 returns whatever ffmpeg has written so far.
+    read = getattr(stream, "read1", stream.read)
     buf = b""
     while True:
-        chunk = stream.read(chunk_size)
+        chunk = read(chunk_size)
         if not chunk:
             if buf.startswith(SOI) and buf.endswith(EOI):
                 yield buf
@@ -157,6 +161,7 @@ def video_frames(
         "-re", "-i", str(path),
         "-an", "-vf", vf,
         "-q:v", str(quality),
+        "-flush_packets", "1",  # hand over each frame as soon as it is encoded
         "-f", "mjpeg", "-",
     ]
 
