@@ -30,6 +30,40 @@ from .render import Fonts, LAYOUTS, fit_image, hex_to_rgb, render  # noqa: E402
 from .sysinfo import METRICS, Collector  # noqa: E402
 
 SERVICE = "hongtai-panel.service"
+
+
+def panel_accessible() -> bool:
+    """True if the panel's tty exists and we can already open it read/write.
+
+    Access may come from any udev rule (or ACL), not only the one this app
+    installs, so checking the device itself avoids a needless root prompt —
+    which hangs the window outright on desktops with no polkit agent.
+    """
+    import os
+
+    from .protocol import find_panel
+
+    try:
+        port = find_panel()
+    except Exception:
+        return False
+    return bool(port) and os.access(port, os.R_OK | os.W_OK)
+
+
+def preview_size(rotation: int) -> tuple[int, int]:
+    """Canvas size for the local preview, before rotation.
+
+    Taken from the last frame the service published, which has the panel's
+    real geometry; falls back to 480x480 before the service has run.
+    """
+    try:
+        from PIL import Image as PILImage
+
+        with PILImage.open(PREVIEW_PATH) as im:
+            w, h = im.size
+    except Exception:
+        return (480, 480)
+    return (h, w) if rotation in (90, 270) else (w, h)
 METRIC_KEYS = list(METRICS)
 METRIC_LABELS = [METRICS[k][0] for k in METRIC_KEYS]
 FITS = ["cover", "contain", "stretch"]
@@ -441,7 +475,7 @@ class Window(Gtk.ApplicationWindow):
         # restart already in flight.
         if self._syncing:
             return False
-        if state and not UDEV_PATH.exists():
+        if state and not UDEV_PATH.exists() and not panel_accessible():
             # Without the rule the service starts and immediately dies on
             # EACCES, which reads as "the switch is broken". Ask for the rule
             # instead. The window is unresponsive while the auth dialog is up.
@@ -546,14 +580,16 @@ class Window(Gtk.ApplicationWindow):
         first = next((p for p in cfg.media_paths if not is_video(p)), None)
         if first is None:
             return None
-        if first == self._bg_cache_for:
+        size = preview_size(cfg.rotation)
+        key = (first, size, cfg.fit)
+        if key == self._bg_cache_for:
             return self._bg_cache
         try:
             from PIL import Image as PILImage
 
             with PILImage.open(first) as im:
-                self._bg_cache = fit_image(im, (480, 480), cfg.fit)
-            self._bg_cache_for = first
+                self._bg_cache = fit_image(im, size, cfg.fit)
+            self._bg_cache_for = key
             return self._bg_cache
         except Exception:
             return None
@@ -566,7 +602,7 @@ class Window(Gtk.ApplicationWindow):
         has_video_bg = any(is_video(p) for p in cfg.media_paths)
         if local and not (has_video_bg and cfg.media_paths):
             background = self._preview_background(cfg)
-            img = render(self.collector.read(), (480, 480), self.fonts, cfg.theme,
+            img = render(self.collector.read(), preview_size(cfg.rotation), self.fonts, cfg.theme,
                          cfg.layout, background=background)
             self._show_pil(img)
             self.preview_note.set_text(
